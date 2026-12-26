@@ -38,7 +38,7 @@ template<unsigned int LENGTH, class T>
 class RingBuffer
 {
 public:
-    RingBuffer() : read_position(0), write_position(0), overrun_flag(false)
+    RingBuffer() : read_position(0), write_position(0)
     {
     }
 
@@ -57,10 +57,15 @@ public:
          * If the next position is where the read cursor is, the buffer is full.
          */
         const unsigned int wp = write_position;
-        const unsigned int next_wp =
-            ((LENGTH & (LENGTH - 1U)) == 0U)
-                ? ((wp + 1U) & (LENGTH - 1U))
-                : ((wp + 1U == LENGTH) ? 0U : (wp + 1U));
+        unsigned int next_wp  = wp + 1U;
+        if ((LENGTH & (LENGTH - 1U)) == 0U)
+        {
+            next_wp &= (LENGTH - 1U);
+        }
+        else if (next_wp == LENGTH)
+        {
+            next_wp = 0U;
+        }
 
         if (next_wp == read_position)
         {
@@ -94,16 +99,18 @@ public:
          * Snapshot both cursors once so the contiguous span calculation
          * is consistent and avoids redundant volatile loads.
          */
-        const unsigned int rp = read_position;
-        const unsigned int wp = write_position;
-        const unsigned int contiguous =
-            (rp > wp) ? (LENGTH - rp) : (wp - rp);
-        const unsigned int max_num_reads =
-            (num_reads_requested > contiguous) ? contiguous : num_reads_requested;
+        const unsigned int rp         = read_position;
+        const unsigned int wp         = write_position;
+        const unsigned int contiguous = (rp > wp) ? (LENGTH - rp) : (wp - rp);
 
         Block<T> block;
         block.SetStart(&(data[rp]));
-        block.SetLength(max_num_reads);
+        if (num_reads_requested <= contiguous)
+        {
+            block.SetLength(num_reads_requested);
+            return block;
+        }
+        block.SetLength(contiguous);
         return block;
     }
 
@@ -121,7 +128,8 @@ public:
         else if (num_reads < LENGTH)
         {
             const unsigned int rem = LENGTH - rp;
-            read_position = (num_reads >= rem) ? (num_reads - rem) : (rp + num_reads);
+            read_position =
+                    (num_reads >= rem) ? (num_reads - rem) : (rp + num_reads);
         }
         else
         {
