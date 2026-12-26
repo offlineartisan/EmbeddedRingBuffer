@@ -38,7 +38,7 @@ template<unsigned int LENGTH, class T>
 class RingBuffer
 {
 public:
-    RingBuffer() : read_position(0), write_position(0)
+    RingBuffer() : read_position(0), write_position(0), overrun_flag(false)
     {
     }
 
@@ -53,14 +53,16 @@ public:
     void Append(T value)
     {
         /*
-         * If the next position is where the read cursor
-         * is then we have a full buffer.
+         * Snapshot write_position once and wrap without integer division.
+         * If the next position is where the read cursor is, the buffer is full.
          */
-        bool buffer_full;
+        const unsigned int wp = write_position;
+        const unsigned int next_wp =
+            ((LENGTH & (LENGTH - 1U)) == 0U)
+                ? ((wp + 1U) & (LENGTH - 1U))
+                : ((wp + 1U == LENGTH) ? 0U : (wp + 1U));
 
-        buffer_full = ((write_position + 1U) % LENGTH) == read_position;
-
-        if (buffer_full)
+        if (next_wp == read_position)
         {
             /*
              * Tried to append a value while the buffer is full.
@@ -73,9 +75,9 @@ public:
              * Buffer isn't full yet, write to the curr write position
              * and increment it by 1.
              */
-            overrun_flag         = false;
-            data[write_position] = value;
-            write_position       = (write_position + 1U) % LENGTH;
+            overrun_flag   = false;
+            data[wp]       = value;
+            write_position = next_wp;
         }
     }
 
@@ -88,78 +90,20 @@ public:
      */
     Block<T> Read(unsigned int num_reads_requested)
     {
-        bool bridges_zero;
-        Block<T> block;
-
         /*
-          * Make sure the number of reads does not bridge the 0 index.
-          * This is because we can only provide 1 contiguous block at
-          * a time.
-          */
-        bridges_zero = (read_position > write_position);
+         * Snapshot both cursors once so the contiguous span calculation
+         * is consistent and avoids redundant volatile loads.
+         */
+        const unsigned int rp = read_position;
+        const unsigned int wp = write_position;
+        const unsigned int contiguous =
+            (rp > wp) ? (LENGTH - rp) : (wp - rp);
+        const unsigned int max_num_reads =
+            (num_reads_requested > contiguous) ? contiguous : num_reads_requested;
 
-        if (bridges_zero)
-        {
-            unsigned int reads_to_end;
-            bool req_surpasses_buffer_end;
-
-            reads_to_end             = LENGTH - read_position;
-            req_surpasses_buffer_end = num_reads_requested > reads_to_end;
-
-            if (req_surpasses_buffer_end)
-            {
-                /*
-                 * If the block requested exceeds the buffer end. Then
-                 * return a block that reaches the end and no more.
-                 */
-                block.SetStart(&(data[read_position]));
-                block.SetLength(reads_to_end);
-            }
-            else
-            {
-                /*
-                 * If the block requested does not exceed 0
-                 * then return a block that reaches the number of reads required.
-                 */
-                block.SetStart(&(data[read_position]));
-                block.SetLength(num_reads_requested);
-            }
-        }
-        else
-        {
-            /*
-             * If the block doesn't bridge the zero then
-             * return the maximum number of reads to the write
-             * cursor.
-             */
-            unsigned int max_num_reads;
-            unsigned int num_reads_to_write_position;
-
-            num_reads_to_write_position = (write_position - read_position);
-
-            if (num_reads_requested > num_reads_to_write_position)
-            {
-                /*
-                 * If the block length requested exceeds the
-                 * number of items available, then restrict
-                 * the block length to the distance to the write position.
-                 */
-                max_num_reads = num_reads_to_write_position;
-            }
-            else
-            {
-                /*
-                 * If the block length requested does not exceed the
-                 * number of items available then the entire
-                 * block is valid.
-                 */
-                max_num_reads = num_reads_requested;
-            }
-
-            block.SetStart(&(data[read_position]));
-            block.SetLength(max_num_reads);
-        }
-
+        Block<T> block;
+        block.SetStart(&(data[rp]));
+        block.SetLength(max_num_reads);
         return block;
     }
 
@@ -169,7 +113,20 @@ public:
      */
     void Skip(unsigned int num_reads)
     {
-        read_position = (read_position + num_reads) % LENGTH;
+        const unsigned int rp = read_position;
+        if ((LENGTH & (LENGTH - 1U)) == 0U)
+        {
+            read_position = (rp + num_reads) & (LENGTH - 1U);
+        }
+        else if (num_reads < LENGTH)
+        {
+            const unsigned int rem = LENGTH - rp;
+            read_position = (num_reads >= rem) ? (num_reads - rem) : (rp + num_reads);
+        }
+        else
+        {
+            read_position = (rp + num_reads) % LENGTH;
+        }
     }
 
     bool Overrun()
@@ -192,30 +149,9 @@ public:
      */
     unsigned int Available()
     {
-        bool bridges_zero;
-        unsigned available_reads;
-
-        bridges_zero = read_position > write_position;
-        available_reads = 0;
-
-        if (bridges_zero)
-        {
-            /* Add the number of reads to zero, and number of reads from 0 to the write cursor */
-            unsigned int num_reads_to_zero;
-            unsigned int num_reads_to_write_position;
-            
-            num_reads_to_zero = LENGTH - read_position;
-            num_reads_to_write_position = write_position;
-
-            available_reads = num_reads_to_zero + num_reads_to_write_position;
-        }
-        else
-        {
-            /* The number of available reads is between the write position and the read position. */
-            available_reads = write_position - read_position;
-        }
-
-        return available_reads;
+        const unsigned int rp = read_position;
+        const unsigned int wp = write_position;
+        return (rp > wp) ? ((LENGTH - rp) + wp) : (wp - rp);
     }
 
 private:
